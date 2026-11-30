@@ -17,6 +17,7 @@
 #include <mutex>
 #include <utility>
 #include <vector>
+#include <map>
 #include <cassert>
 #include <cstddef>
 
@@ -90,6 +91,11 @@ struct Junction: public SupportTreeNode {
     double r = 1;
     Vec3d pos;
 
+    // The pillar this junction sits on, where the code that made it knew. A
+    // caller drawing the tree groups elements by pillar; a junction with no
+    // owner is simply not part of any group.
+    long pillar_id = ID_UNSET;
+
     Junction(const Vec3d &tr, double r_mm) : r(r_mm), pos(tr) {}
 };
 
@@ -160,6 +166,21 @@ struct Pillar: public SupportTreeNode {
     // How many pillars are cascaded with this one
     unsigned links = 0;
 
+    // How many pillars this one is braced to, counted whether or not the
+    // bracing adds to `links`. See PriorPillar::pairs.
+    unsigned pairs = 0;
+
+    // The pillar this one was grown to prop up, for an auxiliary pillar. Such a
+    // pillar carries no head of its own, so without this there is nothing to say
+    // which support it belongs to.
+    long props_for = ID_UNSET;
+
+    // A pillar carried in from a previous generation. It takes part in
+    // neighbour queries and bracing so a newly added support can attach to it,
+    // but its own geometry is NOT emitted: the caller already has that mesh and
+    // it must come back byte-identical. See SupportableMesh::prior.
+    bool frozen = false;
+
     Pillar(const Vec3d &endp, double h, double start_radius, double end_radius)
         : height{h}
         , r_start(start_radius)
@@ -185,6 +206,9 @@ struct Pedestal: public SupportTreeNode {
     Vec3d pos;
     double height, r_bottom, r_top;
 
+    // The pillar this base was put under.
+    long pillar_id = ID_UNSET;
+
     Pedestal(const Vec3d &p, double h, double rbottom, double rtop)
         : pos{p}, height{h}, r_bottom{rbottom}, r_top{rtop}
     {}
@@ -198,6 +222,24 @@ struct Anchor: public Head { using Head::Head; };
 struct Bridge: public SupportTreeNode {
     double r = 0.8;
     Vec3d startp = Vec3d::Zero(), endp = Vec3d::Zero();
+
+    // The pillars this bridge joins, when it joins two. Recorded so a bridge
+    // that reaches a pillar carried in from an earlier generation can be told
+    // apart from the support's own geometry: the caller holds that pillar's
+    // mesh already, and if that pillar is later removed the bridge has to go
+    // with it - on its own, without regenerating the support it belongs to.
+    long owner_a = ID_UNSET;
+    long owner_b = ID_UNSET;
+
+    // Written by the builder function that made the bar, never afterwards.
+    BridgeKind kind = BridgeKind::unset;
+
+    // Truss bars only: laid by the rescue or the safety net of the bracing
+    // planner, judged bar by bar in 3D instead of by the plan rule between
+    // groups. For measurement; not exported.
+    bool relaxed = false;
+    // ... of which the safety net laid it (relaxed is set as well).
+    bool fallback = false;
     
     Bridge(const Vec3d &j1,
            const Vec3d &j2,
@@ -253,14 +295,35 @@ class SupportTreeBuilder {
     mutable bool m_meshcache_valid = false;
     mutable double m_model_height = 0; // the full height of the model
     
+    // What a bar is for and which pillars it joins, written by the function
+    // that makes it.
+    struct BridgeTags
+    {
+        BridgeKind kind;
+        long       owner_a  = SupportTreeNode::ID_UNSET;
+        long       owner_b  = SupportTreeNode::ID_UNSET;
+        bool       relaxed  = false;
+        bool       fallback = false;
+    };
+
+    // Bars are added from parallel routing, so everything about a bar is
+    // written here, under the lock, and the caller gets a copy taken under the
+    // same lock: writing through, or even reading, a reference into the vector
+    // after the lock is gone races with another thread growing that vector.
     template<class BridgeT, class...Args>
-    const BridgeT& _add_bridge(std::vector<BridgeT> &br, Args&&... args)
+    BridgeT _add_bridge(std::vector<BridgeT> &br, const BridgeTags &tags, Args&&... args)
     {
         std::lock_guard<Mutex> lk(m_mutex);
         br.emplace_back(std::forward<Args>(args)...);
-        br.back().id = long(br.size() - 1);
+        BridgeT &b = br.back();
+        b.id       = long(br.size() - 1);
+        b.kind     = tags.kind;
+        b.owner_a  = tags.owner_a;
+        b.owner_b  = tags.owner_b;
+        b.relaxed  = tags.relaxed;
+        b.fallback = tags.fallback;
         m_meshcache_valid = false;
-        return br.back();
+        return b;
     }
     
 public:
@@ -310,6 +373,24 @@ public:
     
     void add_pillar_base(long pid, double baseheight = 3, double radius = 2);
 
+    /// Register a pillar from an earlier generation. It participates in the
+    /// spatial index and in bracing decisions, but merged_mesh() skips it.
+    long add_frozen_pillar(const Vec3d &endp, double h, double r_start, double r_end,
+                           unsigned links, unsigned bridges, unsigned pairs)
+    {
+        std::lock_guard<Mutex> lk(m_mutex);
+        m_pillars.emplace_back(endp, h, r_start, r_end);
+        Pillar &pillar = m_pillars.back();
+        pillar.id = long(m_pillars.size() - 1);
+        pillar.starts_from_head = false;
+        pillar.frozen = true;
+        pillar.links = links;
+        pillar.bridges = bridges;
+        pillar.pairs = pairs;
+        m_meshcache_valid = false;
+        return pillar.id;
+    }
+
     template<class...Args> const Anchor& add_anchor(Args&&...args)
     {
         std::lock_guard<Mutex> lk(m_mutex);
@@ -335,6 +416,15 @@ public:
         
         if(pillar.id >= 0 && size_t(pillar.id) < m_pillars.size()) 
             m_pillars[size_t(pillar.id)].links++;
+    }
+
+    void increment_pairs(const Pillar& pillar)
+    {
+        std::lock_guard<Mutex> lk(m_mutex);
+        assert(pillar.id >= 0 && size_t(pillar.id) < m_pillars.size());
+
+        if(pillar.id >= 0 && size_t(pillar.id) < m_pillars.size())
+            m_pillars[size_t(pillar.id)].pairs++;
     }
     
     unsigned bridgecount(const Pillar &pillar) const {
@@ -366,33 +456,93 @@ public:
         return m_junctions.back();
     }
     
-    const Bridge& add_bridge(const Vec3d &s, const Vec3d &e, double r)
+    // The functions adding bars return a copy, not a reference into the
+    // vector: see _add_bridge.
+
+    /// A free-standing bar. The kind has no default on purpose: every caller
+    /// says what the bar is for. `pillar_id` is the pillar it reaches, if any.
+    Bridge add_bridge(const Vec3d &s, const Vec3d &e, double r, BridgeKind kind,
+                      long pillar_id = SupportTreeNode::ID_UNSET)
     {
-        return _add_bridge(m_bridges, s, e, r);
+        return _add_bridge(m_bridges, {kind, SupportTreeNode::ID_UNSET, pillar_id}, s, e, r);
     }
-    
-    const Bridge& add_bridge(long headid, const Vec3d &endp)
+
+    /// A head's bar to `endp`; `pillar_id` is the pillar it reaches, if any.
+    Bridge add_bridge(long headid, const Vec3d &endp,
+                      long pillar_id = SupportTreeNode::ID_UNSET)
     {
         std::lock_guard<Mutex> lk(m_mutex);
         assert(headid >= 0 && size_t(headid) < m_head_indices.size());
-        
+
         Head &h = m_heads[m_head_indices[size_t(headid)]];
         m_bridges.emplace_back(h.junction_point(), endp, h.r_back_mm);
-        m_bridges.back().id = long(m_bridges.size() - 1);
-        
-        h.bridge_id = m_bridges.back().id;
+        Bridge &b = m_bridges.back();
+        b.id      = long(m_bridges.size() - 1);
+        b.kind    = BridgeKind::head;
+        b.owner_b = pillar_id;
+
+        h.bridge_id = b.id;
         m_meshcache_valid = false;
-        return m_bridges.back();
-    }
-    
-    template<class...Args> const Bridge& add_crossbridge(Args&&... args)
-    {
-        return _add_bridge(m_crossbridges, std::forward<Args>(args)...);
+        return b;
     }
 
-    template<class...Args> const DiffBridge& add_diffbridge(Args&&... args)
+    template<class...Args> Bridge add_crossbridge(Args&&... args)
     {
-        return _add_bridge(m_diffbridges, std::forward<Args>(args)...);
+        return _add_bridge(m_crossbridges, {BridgeKind::truss}, std::forward<Args>(args)...);
+    }
+
+    /// A crossbridge that knows which two pillars it joins.
+    Bridge add_crossbridge_between(long pillar_a, long pillar_b,
+                                   const Vec3d &s, const Vec3d &e, double r,
+                                   bool relaxed, bool fallback = false)
+    {
+        return _add_bridge(m_crossbridges,
+                           {BridgeKind::truss, pillar_a, pillar_b, relaxed, fallback},
+                           s, e, r);
+    }
+
+    /// A free-standing bridge that knows which pillars it joins.
+    ///
+    /// `from_pillar` is optional because not every bar starts on one; when it
+    /// does, saying so is what lets a caller group the bar with both ends
+    /// rather than only the one it reached.
+    /// `kind` has no default, like add_bridge(): a head reaching a pillar and a
+    /// pillar reaching its prop are both made here.
+    Bridge add_bridge_between(long pillar_id, const Vec3d &s,
+                              const Vec3d &e, double r, BridgeKind kind,
+                              long from_pillar = SupportTreeNode::ID_UNSET)
+    {
+        return _add_bridge(m_bridges, {kind, from_pillar, pillar_id}, s, e, r);
+    }
+
+    /// A head-to-pillar bridge that knows which pillar it reached.
+    Bridge add_bridge_to_pillar(long headid, const Vec3d &endp, long pillar_id)
+    {
+        return add_bridge(headid, endp, pillar_id);
+    }
+
+    template<class...Args> DiffBridge add_diffbridge(Args&&... args)
+    {
+        return _add_bridge(m_diffbridges, {BridgeKind::route}, std::forward<Args>(args)...);
+    }
+
+    /// Name the pillar at the far end of a bar laid before that pillar existed.
+    ///
+    /// A route to the ground lays its last bar down BEFORE the pillar it ends
+    /// on, like its junctions (own_junctions_from).
+    void own_bridge(long bridge_id, long pillar_id)
+    {
+        std::lock_guard<Mutex> lk(m_mutex);
+        assert(bridge_id >= 0 && size_t(bridge_id) < m_bridges.size());
+        m_bridges[size_t(bridge_id)].owner_b = pillar_id;
+    }
+
+    /// The same for a widening bar.
+    void own_diffbridge(long bridge_id, long pillar_id)
+    {
+        std::lock_guard<Mutex> lk(m_mutex);
+        assert(bridge_id >= 0 && size_t(bridge_id) < m_diffbridges.size());
+        m_diffbridges[size_t(bridge_id)].owner_b = pillar_id;
     }
     
     Head &head(unsigned id)
@@ -403,7 +553,73 @@ public:
         m_meshcache_valid = false;
         return m_heads[m_head_indices[id]];
     }
-    
+
+    // For readers: unlike the one above, it leaves the mesh cache alone, so
+    // routing can plan from many threads while nothing is written.
+    const Head &head(unsigned id) const
+    {
+        std::lock_guard<Mutex> lk(m_mutex);
+        assert(id < m_head_indices.size());
+
+        return m_heads[m_head_indices[id]];
+    }
+
+    /// How many junctions exist, for a caller about to add some and then say
+    /// which pillar they belong to.
+    inline size_t junctioncount() const {
+        std::lock_guard<Mutex> lk(m_mutex);
+        return m_junctions.size();
+    }
+
+    /// Give every junction from `first` onwards to a pillar.
+    ///
+    /// A route to the ground lays its junctions down BEFORE the pillar they
+    /// belong to exists, so ownership is written afterwards rather than passed
+    /// in. Junctions made elsewhere keep whatever owner they already have.
+    void own_junctions_from(size_t first, long pillar_id)
+    {
+        std::lock_guard<Mutex> lk(m_mutex);
+        for (size_t i = first; i < m_junctions.size(); ++i)
+            m_junctions[i].pillar_id = pillar_id;
+    }
+
+    /// Give every bridge from `first` onwards a pillar at its far end.
+    void own_diffbridges_from(size_t first, long pillar_id)
+    {
+        std::lock_guard<Mutex> lk(m_mutex);
+        for (size_t i = first; i < m_diffbridges.size(); ++i)
+            m_diffbridges[i].owner_b = pillar_id;
+    }
+
+    /// How many crossbridges exist, for a caller about to make some against a
+    /// pillar that does not exist yet.
+    inline size_t crossbridgecount() const {
+        std::lock_guard<Mutex> lk(m_mutex);
+        return m_crossbridges.size();
+    }
+
+    /// Name the far end of every crossbridge from `first` onwards that has none.
+    ///
+    /// interconnect() is called with a candidate pillar BEFORE it is added to
+    /// the builder, so the bars it makes carry ID_UNSET at that end - the
+    /// candidate has no id yet. Filling it in afterwards is what lets a caller
+    /// tell this bracing apart from a bar that carries a pin: without it those
+    /// bars look owner-less, and anything that reasons about ownership - which
+    /// support a bar belongs to, what goes when a pillar is removed - gets them
+    /// wrong.
+    void own_crossbridges_from(size_t first, long pillar_id)
+    {
+        std::lock_guard<Mutex> lk(m_mutex);
+        for (size_t i = first; i < m_crossbridges.size(); ++i)
+            if (m_crossbridges[i].owner_b < 0)
+                m_crossbridges[i].owner_b = pillar_id;
+    }
+
+    inline size_t diffbridgecount() const {
+        std::lock_guard<Mutex> lk(m_mutex);
+        return m_diffbridges.size();
+    }
+
     inline size_t pillarcount() const {
         std::lock_guard<Mutex> lk(m_mutex);
         return m_pillars.size();
@@ -413,6 +629,19 @@ public:
     inline const std::vector<Head>   &heads() const { return m_heads; }
     inline const std::vector<Bridge> &bridges() const { return m_bridges; }
     inline const std::vector<Bridge> &crossbridges() const { return m_crossbridges; }
+    inline const std::vector<Pedestal> &pedestals() const { return m_pedestals; }
+    // Every element, frozen pillars included.
+    //
+    // merged_mesh() leaves out the pillars carried in from earlier generations,
+    // because the caller already holds their geometry and handing it back would
+    // draw them twice. The PAD is grown from the support tree's footprint, and
+    // it belongs to the whole plate rather than to one generation - so it has to
+    // see them, or each added support gets a pad the size of itself.
+    indexed_triangle_set full_mesh(size_t steps = 45) const;
+
+    inline const std::vector<Junction> &junctions() const { return m_junctions; }
+    inline const std::vector<DiffBridge> &diffbridges() const { return m_diffbridges; }
+    inline const std::vector<Anchor> &anchors() const { return m_anchors; }
     
     template<class T> inline IntegerOnly<T, const Pillar&> pillar(T id) const
     {
@@ -431,6 +660,36 @@ public:
         
         return m_pillars[size_t(id)];
     }
+
+    /// Does this bridge reach a pillar carried in from an earlier generation?
+    bool bridge_reaches_frozen(const Bridge &b) const
+    {
+        auto frozen = [this](long pid) {
+            return pid >= 0 && size_t(pid) < m_pillars.size() && m_pillars[size_t(pid)].frozen;
+        };
+        return frozen(b.owner_a) || frozen(b.owner_b);
+    }
+
+    /// The frozen pillar a bridge reaches, or ID_UNSET.
+    long bridge_frozen_target(const Bridge &b) const
+    {
+        auto frozen = [this](long pid) {
+            return pid >= 0 && size_t(pid) < m_pillars.size() && m_pillars[size_t(pid)].frozen;
+        };
+        if (frozen(b.owner_a)) return b.owner_a;
+        if (frozen(b.owner_b)) return b.owner_b;
+        return SupportTreeNode::ID_UNSET;
+    }
+
+    /// Bridges reaching each frozen pillar, meshed on their own.
+    ///
+    /// A brace to a pillar from an earlier generation is geometry that belongs
+    /// to BOTH: it is grown now, but it only makes sense while that pillar
+    /// exists. Kept out of the support's own mesh and handed over separately, it
+    /// can be taken away on its own when that pillar goes - without regrowing
+    /// the support it was grown with, which would move geometry the user has
+    /// already accepted.
+    std::map<long, indexed_triangle_set> frozen_brace_meshes(size_t steps = 16) const;
 
     // WITHOUT THE PAD!!!
     // steps = facet count of support cylinders/cones/spheres. Lowered from 45

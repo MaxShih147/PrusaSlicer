@@ -451,6 +451,12 @@ set(SLIC3R_SOURCES
     SLA/ReprojectPointsOnMesh.hpp
     SLA/DefaultSupportTree.hpp
     SLA/DefaultSupportTree.cpp
+    SLA/BracingPlanner.hpp
+    SLA/BracingPlanner.cpp
+    SLA/BridgeClearance.hpp
+    SLA/BridgeClearance.cpp
+    SLA/RoutePlan.hpp
+    SLA/RoutePlan.cpp
     SLA/BranchingTreeSLA.hpp
     SLA/BranchingTreeSLA.cpp
     SLA/ZCorrection.hpp
@@ -640,9 +646,12 @@ target_link_libraries(libslic3r PRIVATE
     qoi
     fastfloat
     int128
-    nlohmann_json::nlohmann_json
 )
+# nlohmann_json is PUBLIC because SLA/SupportPointIO.hpp - a public header of
+# libslic3r - includes nlohmann/json.hpp. Keeping it PRIVATE would force every
+# consumer (src/CLI, the tests) to find_package and link it again on its own.
 target_link_libraries(libslic3r PUBLIC
+    nlohmann_json::nlohmann_json
     Eigen3::Eigen
     semver
     admesh
