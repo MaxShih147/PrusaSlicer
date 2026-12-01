@@ -72,3 +72,7 @@ The PrusaSlicer is originally based on Slic3r by Alessandro Ranellucci.
 ### How can I use PrusaSlicer from the command line?
 
 Please refer to the [Command Line Interface](https://github.com/prusa3d/PrusaSlicer/wiki/Command-Line-Interface) wiki page.
+
+## Secret scanning
+
+Run once per clone: `git config core.hooksPath .githooks` (needs `gitleaks`: `brew install gitleaks` / `winget install gitleaks`). The pre-commit hook then blocks commits that contain passwords, keys or tokens. CI (`.github/workflows/secret-scan.yml`) scans every push. Rules: `.gitleaks.toml`.
