@@ -1,0 +1,7 @@
+# Findings reviewed on 2026-12-01: test data, documentation samples or upstream code, not real credentials.
+# One fingerprint per line (commit:file:rule:line). Real leaks are deliberately NOT listed here.
+195ec2c74eeeda7e611f96f8cf5b82a2cbe8ca6d:bundled_deps/imgui/imgui/imgui.cpp:generic-api-key:4130
+348ac49ac78653f4445fa232c7e7b946669bc9c6:bundled_deps/imgui/imgui/imgui.cpp:generic-api-key:4130
+c0715866fff208b102b3f7c50fcc8de8e8c50558:src/slic3r/GUI/BackgroundSlicingProcess.cpp:generic-api-key:335
+c17f0108dc8eb649a3f54340103c2c5ce983094c:src/slic3r-shared/src/Slic3r/Biz/UserAccount/UserAccountCommunicationTokenBase.cpp:generic-api-key:28
+c17f0108dc8eb649a3f54340103c2c5ce983094c:src/slic3r-shared/src/Slic3r/Biz/UserAccount/UserAccountCommunicationTokenBase.cpp:jwt:27
